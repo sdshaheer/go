@@ -1,0 +1,628 @@
+package services
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/signintech/gopdf"
+	"github.com/uhc-tech-community-state-medicaid/clinical-profile-download-functionality-poc/config"
+	"github.com/uhc-tech-community-state-medicaid/clinical-profile-download-functionality-poc/models"
+	"github.com/uhc-tech-community-state-medicaid/clinical-profile-download-functionality-poc/utils"
+)
+
+// RiskService calls the risk API and generates PDF from the response
+type RiskService struct{}
+
+// FetchRiskData calls the risk API to get clinical data
+func (s *RiskService) FetchRiskData(req models.PDFRequest) (*models.RiskAPIResponse, error) {
+	// Use the direct Risk API URL from config
+	riskAPIURL := config.RiskAPIEndpoint
+
+	log.Printf("Calling Risk API at: %s", riskAPIURL)
+
+	// Use hardcoded bearer token for development
+	// In a production environment, this should use a proper token management system
+	bearerToken := config.HardcodedBearerToken
+
+	// Make the API request with the bearer token
+	resp, err := utils.MakeAPIRequest(http.MethodPost, riskAPIURL, req, bearerToken)
+	if err != nil {
+		log.Printf("Error making API request: %v", err)
+		return nil, fmt.Errorf("failed to make API request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	// Handle HTTP status codes
+	switch resp.StatusCode {
+	case http.StatusOK:
+		// Continue processing
+		log.Printf("Successfully received response from Risk API")
+	case http.StatusUnauthorized:
+		log.Printf("Unauthorized access to Risk API (401)")
+		return nil, config.ErrUnauthorized
+	case http.StatusNoContent:
+		log.Printf("No content received from Risk API (204)")
+		return nil, config.ErrNotFound
+	default:
+		log.Printf("Unexpected response code from Risk API: %d", resp.StatusCode)
+		return nil, fmt.Errorf("unexpected response code: %d", resp.StatusCode)
+	}
+
+	// Read and parse response body
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		log.Printf("Error reading response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	var riskData models.RiskAPIResponse
+	if err := json.Unmarshal(bodyBytes, &riskData); err != nil {
+		log.Printf("Error parsing response body: %v", err)
+		return nil, fmt.Errorf("failed to parse response body: %w", err)
+	}
+
+	log.Printf("Successfully parsed Risk API response: %d clinical data records", len(riskData.ClinicalData))
+	return &riskData, nil
+}
+
+// GeneratePDF creates a PDF document from the risk data
+func (s *RiskService) GeneratePDF(data *models.RiskAPIResponse) ([]byte, error) {
+	pdf := gopdf.GoPdf{}
+	pdf.Start(gopdf.Config{PageSize: *gopdf.PageSizeA4})
+	pdf.AddPage()
+
+	// Initialize built-in fonts for the PDF
+	err := initializeFonts(&pdf)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize fonts: %w", err)
+	}
+
+	// Add header
+	pdf.SetFillColor(0, 51, 102) // Dark blue
+	pdf.RectFromUpperLeftWithStyle(0, 0, config.PageWidth, config.HeaderHeight, "F")
+	pdf.SetTextColor(255, 255, 255) // White text
+	pdf.SetY(config.HeaderHeight / 2)
+	pdf.SetX(config.MarginX)
+	pdf.Cell(nil, "Clinical Profile Risk Report")
+
+	// Add member details
+	pdf.SetY(config.HeaderHeight + 20)
+	pdf.SetX(config.MarginX)
+	pdf.SetTextColor(0, 0, 0) // Black text
+	pdf.SetFontSize(config.FontSizeTitle)
+
+	// Add member details section
+	addMemberDetailsSection(&pdf, data.MemberDetails)
+
+	// Add report date
+	pdf.Br(config.LineHeight * 2)
+	pdf.SetX(config.MarginX)
+	pdf.Cell(nil, fmt.Sprintf("Report Date: %s", time.Now().Format("January 2, 2006")))
+
+	// Add clinical data in a single table
+	pdf.Br(config.LineHeight * 2)
+	pdf.SetFontSize(config.FontSizeTitle)
+	pdf.SetX(config.MarginX)
+	pdf.Cell(nil, "Clinical Risk Data")
+	pdf.Br(config.LineHeight * 1.5)
+
+	if len(data.ClinicalData) > 0 {
+		// Create a single table for all clinical data
+		createSingleClinicalDataTable(&pdf, data.ClinicalData)
+	} else {
+		pdf.SetX(config.MarginX)
+		pdf.Cell(nil, "No clinical risk data available")
+	}
+
+	// Add footer
+	createFooter(&pdf)
+
+	// Write PDF to buffer
+	var buffer bytes.Buffer
+	err = pdf.Write(&buffer)
+	if err != nil {
+		return nil, fmt.Errorf("failed to write PDF: %w", err)
+	}
+
+	return buffer.Bytes(), nil
+}
+
+// initializeFonts sets up the fonts for the PDF
+func initializeFonts(pdf *gopdf.GoPdf) error {
+	// First check if custom font exists
+	fontPath := filepath.Join("assets", "fonts", "arial.ttf")
+	if _, err := os.Stat(fontPath); err == nil {
+		// Custom font exists, use it
+		err = pdf.AddTTFFont("arial", fontPath)
+		if err != nil {
+			log.Printf("Warning: Failed to load custom font from %s: %v", fontPath, err)
+			// Continue with built-in fonts
+		} else {
+			pdf.SetFont("arial", "", config.FontSizeHeader)
+			return nil
+		}
+	}
+
+	// If we reach here, use built-in fonts
+	err := pdf.SetFont("Helvetica", "", config.FontSizeHeader)
+	if err != nil {
+		return fmt.Errorf("failed to set Helvetica font: %w", err)
+	}
+	
+	return nil
+}
+
+// addMemberDetailsSection adds the member details to the PDF
+func addMemberDetailsSection(pdf *gopdf.GoPdf, member *models.MemberDetails) {
+	if member != nil {
+		memberInfo := fmt.Sprintf("Member: %s %s", member.FirstName, member.LastName)
+		if member.FirstName == "NA" && member.LastName == "NA" {
+			memberInfo = "Member: [Not Available]"
+		}
+		pdf.Cell(nil, memberInfo)
+		pdf.Br(config.LineHeight)
+		pdf.SetX(config.MarginX)
+
+		altruistaID := member.AltruistaID
+		if altruistaID == "NA" || altruistaID == "" {
+			altruistaID = "[Not Available]"
+		}
+		pdf.Cell(nil, fmt.Sprintf("Altruista ID: %s", altruistaID))
+
+		pdf.Br(config.LineHeight)
+		pdf.SetX(config.MarginX)
+
+		dob := member.DateOfBirth
+		if dob == "NA" || dob == "" {
+			dob = "[Not Available]"
+		}
+		pdf.Cell(nil, fmt.Sprintf("Date of Birth: %s", dob))
+
+		pdf.Br(config.LineHeight)
+		pdf.SetX(config.MarginX)
+
+		gender := member.Gender
+		if gender == "NA" || gender == "" {
+			gender = "[Not Available]"
+		}
+		pdf.Cell(nil, fmt.Sprintf("Gender: %s", gender))
+	} else {
+		pdf.Cell(nil, "Member: [Not Available]")
+	}
+}
+
+// createSingleClinicalDataTable creates a single table for all clinical data
+func createSingleClinicalDataTable(pdf *gopdf.GoPdf, clinicalData []models.ClinicalData) {
+	// Table dimensions
+	tableStartX := float64(config.MarginX)
+	tableWidth := config.PageWidth - (2 * config.MarginX)
+	
+	// Column widths as percentages of table width (removed Risk Triggers column)
+	colWidths := []float64{
+		tableWidth * 0.40, // Risk Type column (40%)
+		tableWidth * 0.35, // Category column (35%)
+		tableWidth * 0.25, // Start Date column (25%)
+	}
+
+	// Table header
+	tableY := pdf.GetY()
+	
+	// Draw header background
+	pdf.SetFillColor(220, 230, 240) // Light blue background
+	pdf.RectFromUpperLeftWithStyle(tableStartX, tableY, tableWidth, config.LineHeight*1.5, "F")
+	
+	// Draw header text
+	pdf.SetTextColor(0, 0, 0) // Black text
+	pdf.SetFontSize(config.FontSizeContent)
+	pdf.SetFont("Helvetica", "B", config.FontSizeContent) // Bold for header
+	
+	headerY := tableY + 5 // Add some padding
+	
+	// Risk Type header
+	pdf.SetY(headerY)
+	pdf.SetX(tableStartX + 5) // Add left padding
+	pdf.Cell(nil, "Risk Type")
+	
+	// Category header
+	pdf.SetY(headerY)
+	pdf.SetX(tableStartX + colWidths[0] + 5)
+	pdf.Cell(nil, "Category")
+	
+	// Start Date header
+	pdf.SetY(headerY)
+	pdf.SetX(tableStartX + colWidths[0] + colWidths[1] + 5)
+	pdf.Cell(nil, "Start Date")
+	
+	// Reset font
+	pdf.SetFont("Helvetica", "", config.FontSizeContent)
+	
+	// Draw header borders
+	pdf.SetLineWidth(0.5)
+	pdf.Line(tableStartX, tableY, tableStartX+tableWidth, tableY) // Top horizontal
+	pdf.Line(tableStartX, tableY+config.LineHeight*1.5, tableStartX+tableWidth, tableY+config.LineHeight*1.5) // Bottom horizontal
+	pdf.Line(tableStartX, tableY, tableStartX, tableY+config.LineHeight*1.5) // Left vertical
+	pdf.Line(tableStartX+tableWidth, tableY, tableStartX+tableWidth, tableY+config.LineHeight*1.5) // Right vertical
+	
+	// Internal vertical lines for header
+	pdf.Line(tableStartX+colWidths[0], tableY, tableStartX+colWidths[0], tableY+config.LineHeight*1.5)
+	pdf.Line(tableStartX+colWidths[0]+colWidths[1], tableY, tableStartX+colWidths[0]+colWidths[1], tableY+config.LineHeight*1.5)
+	
+	// Move to data rows
+	currentY := tableY + config.LineHeight*1.5
+	
+	// Create a map to store reference data for detailed section
+	referenceData := make(map[string]map[string][]string)
+	
+	// Process each risk data item
+	for i, riskData := range clinicalData {
+		// Store data for reference section
+		if _, exists := referenceData[riskData.RiskType]; !exists {
+			referenceData[riskData.RiskType] = make(map[string][]string)
+		}
+		referenceData[riskData.RiskType][riskData.RiskCategory] = riskData.RiskTrigger
+		
+		// Format all text fields with word wrapping
+		formattedRiskType := formatText(riskData.RiskType, colWidths[0]-10, "  ")
+		formattedCategory := formatText(riskData.RiskCategory, colWidths[1]-10, "  ")
+		formattedStartDate := formatText(riskData.RiskStartDate, colWidths[2]-10, "  ")
+		
+		// Calculate row height based on the maximum number of lines in any column
+		riskTypeLines := len(formattedRiskType)
+		categoryLines := len(formattedCategory)
+		startDateLines := len(formattedStartDate)
+		
+		maxLines := max(riskTypeLines, max(categoryLines, startDateLines))
+		if maxLines == 0 {
+			maxLines = 1 // Ensure minimum height
+		}
+		
+		rowHeight := float64(maxLines)*config.LineHeight + 10 // Add padding
+		
+		// Check if we need a new page
+		if currentY+rowHeight > config.PageHeight-config.FooterHeight-20 {
+			createFooter(pdf)
+			pdf.AddPage()
+			pdf.SetFont("Helvetica", "", config.FontSizeContent)
+			
+			// Redraw the table header on the new page
+			currentY = config.MarginY
+			
+			// Add the title again
+			pdf.SetY(currentY)
+			pdf.SetFontSize(config.FontSizeTitle)
+			pdf.SetX(config.MarginX)
+			pdf.SetTextColor(0, 0, 0) // Black text
+			pdf.Cell(nil, "Clinical Risk Data (continued)")
+			pdf.Br(config.LineHeight)
+			
+			// Update position for header
+			currentY = pdf.GetY()
+			tableY = currentY
+			
+			// Draw header background
+			pdf.SetFillColor(220, 230, 240) // Light blue background
+			pdf.RectFromUpperLeftWithStyle(tableStartX, currentY, tableWidth, config.LineHeight*1.5, "F")
+			
+			// Draw header text
+			pdf.SetTextColor(0, 0, 0) // Black text
+			pdf.SetFontSize(config.FontSizeContent)
+			pdf.SetFont("Helvetica", "B", config.FontSizeContent) // Bold for header
+			
+			headerY = currentY + 5 // Add some padding
+			
+			// Risk Type header
+			pdf.SetY(headerY)
+			pdf.SetX(tableStartX + 5) // Add left padding
+			pdf.Cell(nil, "Risk Type")
+			
+			// Category header
+			pdf.SetY(headerY)
+			pdf.SetX(tableStartX + colWidths[0] + 5)
+			pdf.Cell(nil, "Category")
+			
+			// Start Date header
+			pdf.SetY(headerY)
+			pdf.SetX(tableStartX + colWidths[0] + colWidths[1] + 5)
+			pdf.Cell(nil, "Start Date")
+			
+			// Reset font
+			pdf.SetFont("Helvetica", "", config.FontSizeContent)
+			
+			// Draw header borders
+			pdf.SetLineWidth(0.5)
+			pdf.Line(tableStartX, currentY, tableStartX+tableWidth, currentY) // Top horizontal
+			pdf.Line(tableStartX, currentY+config.LineHeight*1.5, tableStartX+tableWidth, currentY+config.LineHeight*1.5) // Bottom horizontal
+			pdf.Line(tableStartX, currentY, tableStartX, currentY+config.LineHeight*1.5) // Left vertical
+			pdf.Line(tableStartX+tableWidth, currentY, tableStartX+tableWidth, currentY+config.LineHeight*1.5) // Right vertical
+			
+			// Internal vertical lines for header
+			pdf.Line(tableStartX+colWidths[0], currentY, tableStartX+colWidths[0], currentY+config.LineHeight*1.5)
+			pdf.Line(tableStartX+colWidths[0]+colWidths[1], currentY, tableStartX+colWidths[0]+colWidths[1], currentY+config.LineHeight*1.5)
+			
+			currentY += config.LineHeight * 1.5
+		}
+		
+		// Row background (alternating colors)
+		if i%2 == 1 {
+			pdf.SetFillColor(245, 245, 245) // Light gray for alternating rows
+			pdf.RectFromUpperLeftWithStyle(tableStartX, currentY, tableWidth, rowHeight, "F")
+		}
+		
+		// Add row content
+		pdf.SetTextColor(0, 0, 0) // Black text
+		
+		// Risk Type (with wrapping)
+		cellY := currentY + 5 // Add top padding
+		for _, line := range formattedRiskType {
+			pdf.SetY(cellY)
+			pdf.SetX(tableStartX + 5) // Add left padding
+			pdf.Cell(nil, line)
+			cellY += config.LineHeight
+		}
+		
+		// Category (with wrapping) - add reference number for detailed section
+		cellY = currentY + 5
+		
+		// Make category text blue to indicate references
+		pdf.SetTextColor(0, 0, 255) // Blue text
+		
+		// Add reference number
+		refNumber := fmt.Sprintf("%d", i+1)
+		categoryText := formattedCategory
+		if len(categoryText) > 0 {
+			categoryText[0] = categoryText[0] + " [" + refNumber + "]"
+		}
+		
+		for _, line := range categoryText {
+			pdf.SetY(cellY)
+			pdf.SetX(tableStartX + colWidths[0] + 5)
+			pdf.Cell(nil, line)
+			cellY += config.LineHeight
+		}
+		
+		// Reset text color
+		pdf.SetTextColor(0, 0, 0) // Black text
+		
+		// Start Date (with wrapping)
+		cellY = currentY + 5
+		for _, line := range formattedStartDate {
+			pdf.SetY(cellY)
+			pdf.SetX(tableStartX + colWidths[0] + colWidths[1] + 5)
+			pdf.Cell(nil, line)
+			cellY += config.LineHeight
+		}
+		
+		// Draw row borders
+		pdf.SetLineWidth(0.5)
+		pdf.Line(tableStartX, currentY, tableStartX+tableWidth, currentY) // Top horizontal
+		pdf.Line(tableStartX, currentY+rowHeight, tableStartX+tableWidth, currentY+rowHeight) // Bottom horizontal
+		pdf.Line(tableStartX, currentY, tableStartX, currentY+rowHeight) // Left vertical
+		pdf.Line(tableStartX+tableWidth, currentY, tableStartX+tableWidth, currentY+rowHeight) // Right vertical
+		
+		// Internal vertical lines
+		pdf.Line(tableStartX+colWidths[0], currentY, tableStartX+colWidths[0], currentY+rowHeight)
+		pdf.Line(tableStartX+colWidths[0]+colWidths[1], currentY, tableStartX+colWidths[0]+colWidths[1], currentY+rowHeight)
+		
+		// Move to next row
+		currentY += rowHeight
+	}
+	
+	// Add space after table
+	currentY += config.LineHeight * 2
+	
+	// Add Reference section with detailed risk triggers
+	addRiskTriggerDetailsSection(pdf, referenceData, clinicalData, currentY)
+}
+
+// addRiskTriggerDetailsSection adds a detailed section with all risk triggers
+func addRiskTriggerDetailsSection(pdf *gopdf.GoPdf, referenceData map[string]map[string][]string, clinicalData []models.ClinicalData, startY float64) {
+	tableStartX := float64(config.MarginX)
+	
+	// Set title for reference section
+	pdf.SetY(startY)
+	pdf.SetX(tableStartX)
+	pdf.SetFontSize(config.FontSizeTitle)
+	pdf.SetTextColor(0, 0, 0) // Black text
+	pdf.Cell(nil, "Detailed Risk Triggers")
+	pdf.Br(config.LineHeight * 1.5)
+	
+	currentY := pdf.GetY()
+	
+	// Process each clinical data item to keep the order consistent with the table
+	for i, riskData := range clinicalData {
+		// Check if we need a new page
+		if currentY + config.LineHeight*3 > config.PageHeight - config.FooterHeight - 20 {
+			createFooter(pdf)
+			pdf.AddPage()
+			
+			// Reset position
+			currentY = config.MarginY
+			
+			// Add continued section title
+			pdf.SetY(currentY)
+			pdf.SetX(tableStartX)
+			pdf.SetFontSize(config.FontSizeTitle)
+			pdf.SetTextColor(0, 0, 0) // Black text
+			pdf.Cell(nil, "Detailed Risk Triggers (continued)")
+			pdf.Br(config.LineHeight * 1.5)
+			
+			currentY = pdf.GetY()
+		}
+		
+		// Reference number
+		refNumber := fmt.Sprintf("[%d]", i+1)
+		
+		// Print reference section header
+		pdf.SetY(currentY)
+		pdf.SetX(tableStartX)
+		pdf.SetFontSize(config.FontSizeSubtitle)
+		pdf.SetTextColor(0, 0, 255) // Blue text for reference number
+		pdf.Cell(nil, refNumber)
+		
+		// Print category name
+		pdf.SetX(tableStartX + 20)
+		pdf.SetTextColor(0, 0, 0) // Black text
+		pdf.Cell(nil, fmt.Sprintf("%s (%s)", riskData.RiskCategory, riskData.RiskType))
+		pdf.Br(config.LineHeight)
+		
+		// Print risk triggers
+		pdf.SetFontSize(config.FontSizeContent)
+		pdf.SetX(tableStartX + 20)
+		
+		if len(riskData.RiskTrigger) > 0 {
+			for _, trigger := range riskData.RiskTrigger {
+				// Check if we need a new page for this trigger
+				if pdf.GetY() + config.LineHeight > config.PageHeight - config.FooterHeight - 20 {
+					createFooter(pdf)
+					pdf.AddPage()
+					currentY = config.MarginY
+					pdf.SetY(currentY)
+					pdf.SetFontSize(config.FontSizeContent)
+				}
+				
+				// Format and print the trigger text with wrapping
+				triggerLines := formatText("• "+trigger, config.PageWidth - config.MarginX*2 - 25, "  ")
+				for _, line := range triggerLines {
+					pdf.SetX(tableStartX + 20)
+					pdf.Cell(nil, line)
+					pdf.Br(config.LineHeight)
+				}
+			}
+		} else {
+			pdf.SetX(tableStartX + 20)
+			pdf.Cell(nil, "No triggers defined")
+			pdf.Br(config.LineHeight)
+		}
+		
+		// Add spacing between categories
+		pdf.Br(config.LineHeight)
+		currentY = pdf.GetY()
+	}
+}
+
+// formatRiskTriggers formats risk triggers with word wrapping to fit within the specified width
+func formatRiskTriggers(triggers []string, maxWidth float64) []string {
+	var formattedLines []string
+	
+	if len(triggers) == 0 {
+		return formattedLines
+	}
+	
+	// Calculate approximate characters per line (rough estimate)
+	// Assuming average character width is about 5 points in the font we're using
+	charsPerLine := int(maxWidth / 5)
+	
+	for _, trigger := range triggers {
+		// Add bullet point
+		triggerText := "• " + trigger
+		
+		// If trigger fits in a single line, add it directly
+		if len(triggerText) <= charsPerLine {
+			formattedLines = append(formattedLines, triggerText)
+			continue
+		}
+		
+		// Need to wrap the text
+		words := strings.Split(trigger, " ")
+		currentLine := "• "
+		
+		for _, word := range words {
+			// Check if adding this word would exceed the line width
+			if len(currentLine)+len(word)+1 > charsPerLine {
+				// Line would be too long, add current line and start a new one
+				formattedLines = append(formattedLines, currentLine)
+				currentLine = "  " + word // Indent continuation lines
+			} else {
+				// Add word to current line
+				if currentLine == "• " || currentLine == "  " {
+					currentLine += word
+				} else {
+					currentLine += " " + word
+				}
+			}
+		}
+		
+		// Add the last line
+		if currentLine != "• " && currentLine != "  " {
+			formattedLines = append(formattedLines, currentLine)
+		}
+	}
+	
+	return formattedLines
+}
+
+// formatText wraps any text to fit within a specified width
+func formatText(text string, maxWidth float64, indent string) []string {
+	var formattedLines []string
+	
+	if text == "" {
+		return formattedLines
+	}
+	
+	// Calculate approximate characters per line (rough estimate)
+	// Assuming average character width is about 5 points in the font we're using
+	charsPerLine := int(maxWidth / 5)
+	
+	// If text fits in a single line, add it directly
+	if len(text) <= charsPerLine {
+		formattedLines = append(formattedLines, text)
+		return formattedLines
+	}
+	
+	// Need to wrap the text
+	words := strings.Split(text, " ")
+	currentLine := ""
+	
+	for _, word := range words {
+		// Check if adding this word would exceed the line width
+		if len(currentLine)+len(word)+1 > charsPerLine {
+			// Line would be too long, add current line and start a new one
+			formattedLines = append(formattedLines, currentLine)
+			currentLine = indent + word // Indent continuation lines
+		} else {
+			// Add word to current line
+			if currentLine == "" {
+				currentLine = word
+			} else {
+				currentLine += " " + word
+			}
+		}
+	}
+	
+	// Add the last line
+	if currentLine != "" {
+		formattedLines = append(formattedLines, currentLine)
+	}
+	
+	return formattedLines
+}
+
+// createFooter adds a footer to the PDF
+func createFooter(pdf *gopdf.GoPdf) {
+	pdf.SetY(config.PageHeight - config.FooterHeight)
+	pdf.SetFillColor(0, 51, 102) // Dark blue
+	pdf.RectFromUpperLeftWithStyle(0, config.PageHeight-config.FooterHeight, config.PageWidth, config.FooterHeight, "F")
+	pdf.SetTextColor(255, 255, 255) // White text
+	pdf.SetFontSize(config.FontSizeFooter)
+	pdf.SetY(config.PageHeight - config.FooterHeight/2)
+	pdf.SetX(config.MarginX)
+	pdf.Cell(nil, "Confidential - For internal use only")
+	pdf.SetX(config.PageWidth - config.MarginX - 100)
+	pdf.Cell(nil, fmt.Sprintf("Page %d", pdf.GetNumberOfPages()))
+}
+
+// max returns the maximum of two integers
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
